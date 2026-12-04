@@ -3,7 +3,7 @@
 --
 -- QueryResult shape:
 --   {
---     groups       = { { name = string, tasks = { Task, ... } }, ... },
+--     groups       = { { name = string, tasks = { Task, ... }, segments, parts }, ... },
 --     total        = N,
 --     hide_flags   = { priority = bool, due_date = bool, ... },
 --     header_summary = 'not done · sorted by due asc · grouped by tags',
@@ -68,7 +68,11 @@ local function header_summary(ast)
   if #ast.group_by > 0 then
     local group_parts = {}
     for _, g in ipairs(ast.group_by) do
-      group_parts[#group_parts + 1] = g.key
+      local label = g.key
+      if g.from_level and g.from_level > 1 then
+        label = label .. " from level " .. g.from_level
+      end
+      group_parts[#group_parts + 1] = label
     end
     parts[#parts + 1] = "grouped by " .. table.concat(group_parts, ", ")
   end
@@ -190,7 +194,7 @@ function M.run(ast, index, workspace_root)
   -- 4. Group.
   --    If no group_by directives, all tasks go into a single unnamed group.
   local group_names_ordered = {} -- ordered list of unique group name strings
-  local group_map = {} -- name → { name, tasks = {}, segments, rep }
+  local group_map = {} -- name → { name, tasks = {}, segments, parts, rep }
 
   -- `sort_groups_by` is opt-in (`# nvim: sort groups by <key>`).  When it is
   -- absent, nothing below allocates and step 5 takes the historical
@@ -234,7 +238,7 @@ function M.run(ast, index, workspace_root)
       local g = group_map[membership.name]
       if not g then
         group_names_ordered[#group_names_ordered + 1] = membership.name
-        g = { name = membership.name, tasks = {}, segments = membership.segments }
+        g = { name = membership.name, tasks = {}, segments = membership.segments, parts = membership.parts }
         group_map[membership.name] = g
       end
       g.tasks[#g.tasks + 1] = item.task
@@ -250,41 +254,124 @@ function M.run(ast, index, workspace_root)
   end
 
   -- 5. Sort groups.
+  --
+  -- A group's ordering units are its TOKENS: the parts of every group_by level
+  -- in order (group.resolve_detailed `parts`), each tagged with its level.  A
+  -- level has one token, except `# nvim: group by heading path`, which has one
+  -- per heading.  Two rules hold on every path that walks tokens:
+  --   * the first token that differs decides, level by level;
+  --   * a group whose heading path is a PREFIX of another's is its parent and
+  --     comes first, whatever the direction — so a parent group stays directly
+  --     above its child groups.
+  local has_heading_path = false
+  for _, directive in ipairs(ast.group_by) do
+    if directive.key == "heading path" then
+      has_heading_path = true
+    end
+  end
+
+  -- Token list of group *name*, built once per group.
+  local tokens_of = {}
+  local function tokens(name)
+    local t = tokens_of[name]
+    if t == nil then
+      t = {}
+      for level, parts in ipairs(group_map[name].parts or {}) do
+        for _, text in ipairs(parts) do
+          t[#t + 1] = { level = level, text = text }
+        end
+      end
+      tokens_of[name] = t
+    end
+    return t
+  end
+
+  --- Compare groups *a* and *b* token by token.  *rank(j, ta, tb)* orders two
+  --- DIFFERENT tokens at the same position j and level (< 0 / > 0, never 0).
+  --- @return boolean  a before b
+  local function token_less(a, b, rank)
+    local ta, tb = tokens(a), tokens(b)
+    for j = 1, math.min(#ta, #tb) do
+      local x, y = ta[j], tb[j]
+      if x.level ~= y.level then
+        -- One heading path ended earlier: that group moved on to the next
+        -- level, so its path is a prefix of the other's — the parent.
+        return x.level > y.level
+      end
+      if x.text ~= y.text then
+        return rank(j, ta, tb) < 0
+      end
+    end
+    -- Every shared token matched: the shorter path is the parent; equal
+    -- lengths are the same group (names are unique keys).
+    return #ta < #tb
+  end
+
+  --- Total order on two different texts: case-insensitive, then bytes.
+  local function text_order(x, y)
+    local r = vim.stricmp(x, y)
+    if r == 0 then
+      -- Distinct texts that stricmp calls equal (case-only differences):
+      -- byte-compare so the ordering stays total.  table.sort is not stable
+      -- and needs a strict weak ordering.
+      r = x < y and -1 or 1
+    end
+    return r
+  end
+
   if not order_by_member then
     -- Default: locale-aware alphabetical.
     -- When group_by has a reverse flag, the *first* key's reverse governs group order.
     local group_reverse = #ast.group_by > 0 and ast.group_by[1].reverse or false
-    table.sort(group_names_ordered, function(a, b)
-      local cmp = vim.stricmp(a, b)
-      if group_reverse then
-        return cmp > 0
-      end
-      return cmp < 0
-    end)
+    if not has_heading_path then
+      table.sort(group_names_ordered, function(a, b)
+        local cmp = vim.stricmp(a, b)
+        if group_reverse then
+          return cmp > 0
+        end
+        return cmp < 0
+      end)
+    else
+      -- One heading at a time, not the joined name: "A (b)" must not sort
+      -- between "A" and "A > c" ("(" is before ">").
+      table.sort(group_names_ordered, function(a, b)
+        return token_less(a, b, function(j, ta, tb)
+          local r = text_order(ta[j].text, tb[j].text)
+          return group_reverse and -r or r
+        end)
+      end)
+    end
   else
     -- Opt-in: order groups by their best member under `sort_groups_by`.
     --
-    -- Ordering is HIERARCHICAL — level 1 first, then level 2 within each level-1
-    -- cohort, and so on — because the flat "## a / b" headers rely on groups
-    -- sharing a prefix staying adjacent.  We walk the SEGMENT arrays returned by
-    -- group.resolve_detailed rather than splitting the joined name on " / ": a
-    -- segment can itself contain " / " (a `heading` group like
-    -- "## Design / Build"), so a re-split would slice such groups at the wrong
-    -- place and scramble their level assignment.
+    -- Ordering is HIERARCHICAL — token 1 first, then token 2 within each
+    -- token-1 cohort, and so on — because the flat "## a / b" headers rely on
+    -- groups sharing a prefix staying adjacent.  We walk the structured tokens
+    -- rather than splitting the joined name on " / ": a segment can itself
+    -- contain " / " (a `heading` group like "## Design / Build"), so a re-split
+    -- would slice such groups at the wrong place and scramble their levels.
     --
-    -- Level i cannot be ordered by each group's OWN best member: several groups
-    -- may share a level-i prefix, and the header for that prefix must sit
-    -- wherever its best member — over the whole cohort — belongs.  So pre-compute
-    -- the best member per prefix cohort.  Prefix keys join with "\0", never
-    -- " / ", for the same reason: "\0" cannot occur in a group name, so distinct
-    -- prefixes stay distinct.
+    -- Token j cannot be ordered by each group's OWN best member: several
+    -- groups may share a prefix, and the header for that prefix must sit
+    -- wherever its best member — over the whole cohort — belongs.  So
+    -- pre-compute the best member per prefix cohort.  A heading path parent's
+    -- cohort includes its child groups, so a whole family moves as one.
+    -- Prefix keys join "<level>\1<text>" tokens with "\0": neither byte can
+    -- occur in a group name, so distinct prefixes stay distinct.
+    local function prefix_key(t, j)
+      local keys = {}
+      for i = 1, j do
+        keys[i] = t[i].level .. "\1" .. t[i].text
+      end
+      return table.concat(keys, "\0")
+    end
+
     local cohort_rep = {}
     for _, name in ipairs(group_names_ordered) do
       local g = group_map[name]
-      local prefix = {}
-      for i, seg in ipairs(g.segments) do
-        prefix[i] = seg
-        local key = table.concat(prefix, "\0")
+      local t = tokens(name)
+      for j = 1, #t do
+        local key = prefix_key(t, j)
         local cur = cohort_rep[key]
         -- Same chain as the per-group pass above: a cohort candidate tied on
         -- `sort_groups_by` must still be settled by `ast.sort_by`, otherwise the
@@ -297,49 +384,38 @@ function M.run(ast, index, workspace_root)
     end
 
     table.sort(group_names_ordered, function(a, b)
-      local sa, sb = group_map[a].segments, group_map[b].segments
-      local prefix_a, prefix_b = {}, {}
-      for i = 1, math.min(#sa, #sb) do
-        prefix_a[i], prefix_b[i] = sa[i], sb[i]
-        if sa[i] ~= sb[i] then
-          local ra = cohort_rep[table.concat(prefix_a, "\0")]
-          local rb = cohort_rep[table.concat(prefix_b, "\0")]
-          local r = 0
-          if ra and rb then
-            -- Ties are the common case (many groups share a top-priority task),
-            -- so fall through to the task-level `sort by` chain before giving up.
-            r = sort_mod.rank(sort_groups_by, ra, rb)
-            if r == 0 then
-              r = sort_mod.rank(ast.sort_by, ra, rb)
-            end
-          end
+      return token_less(a, b, function(j, ta, tb)
+        local ra = cohort_rep[prefix_key(ta, j)]
+        local rb = cohort_rep[prefix_key(tb, j)]
+        local r = 0
+        if ra and rb then
+          -- Ties are the common case (many groups share a top-priority task),
+          -- so fall through to the task-level `sort by` chain before giving up.
+          r = sort_mod.rank(sort_groups_by, ra, rb)
           if r == 0 then
-            -- Same tiebreak the alphabetical path uses, but on the SEGMENT.
-            r = vim.stricmp(sa[i], sb[i])
+            r = sort_mod.rank(ast.sort_by, ra, rb)
           end
-          if r == 0 then
-            -- Distinct segments that stricmp calls equal (case-only
-            -- differences): byte-compare so the ordering stays total.
-            -- table.sort is not stable and needs a strict weak ordering.
-            r = sa[i] < sb[i] and -1 or 1
-          end
-          -- Per-level reverse: under member ordering each group_by key's own
-          -- `reverse` flips ordering at ITS OWN level.  (The alphabetical path
-          -- above keeps the historical first-key-only semantics.)
-          if ast.group_by[i] and ast.group_by[i].reverse then
-            r = -r
-          end
-          return r < 0
         end
-      end
-      -- Every shared level matched: same group (names are unique keys).
-      return false
+        if r == 0 then
+          -- Same tiebreak the alphabetical path uses, but on the TOKEN.
+          r = text_order(ta[j].text, tb[j].text)
+        end
+        -- Per-level reverse: under member ordering each group_by key's own
+        -- `reverse` flips ordering at ITS OWN level.  (The alphabetical path
+        -- above keeps the historical first-key-only semantics.)
+        local directive = ast.group_by[ta[j].level]
+        if directive and directive.reverse then
+          r = -r
+        end
+        return r
+      end)
     end)
   end
 
   -- 6. Apply limit (total cap across all groups).  Each group keeps its
-  --    per-key `segments` (group.resolve_detailed): the group-top write path
-  --    reads the levels from them, never from a " / " split of the name.
+  --    per-key `segments` and `parts` (group.resolve_detailed): the group-top
+  --    write path reads the levels from them, never from a " / " split of the
+  --    name.
   local groups = {}
   local total = 0
 
@@ -356,13 +432,13 @@ function M.run(ast, index, workspace_root)
         total = total + 1
       end
       remaining = remaining - #slice
-      groups[#groups + 1] = { name = name, tasks = slice, segments = g.segments }
+      groups[#groups + 1] = { name = name, tasks = slice, segments = g.segments, parts = g.parts }
     end
   else
     for _, name in ipairs(group_names_ordered) do
       local g = group_map[name]
       total = total + #g.tasks
-      groups[#groups + 1] = { name = name, tasks = g.tasks, segments = g.segments }
+      groups[#groups + 1] = { name = name, tasks = g.tasks, segments = g.segments, parts = g.parts }
     end
   end
 

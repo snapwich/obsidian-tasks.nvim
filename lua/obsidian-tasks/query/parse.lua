@@ -5,7 +5,8 @@
 --   {
 --     filters  = { node, ... },   -- each node: { kind, children | filter }
 --     sort_by  = { { key, reverse }, ... },
---     group_by = { { key, reverse }, ... },
+--     group_by = { { key, reverse, from_level? }, ... },  -- from_level: only
+--                                     -- key "heading path" (`# nvim:` line)
 --     sort_groups_by = { { key, reverse }, ... },  -- nvim-only, see below
 --     limit    = N or nil,
 --     hide     = { 'priority', 'due date', ... },
@@ -786,6 +787,37 @@ local function parse_nvim_directive(ast, directive, line, line_num)
     key = lower:match("^sort groups by (.+)$")
     if key and SORT_KEYS[key] then
       ast.sort_groups_by[#ast.sort_groups_by + 1] = { key = key, reverse = false }
+      return
+    end
+  end
+
+  -- ── group by heading path [from level N] [reverse] ────────────────────
+  -- Groups by the chain of headings above the task ("A > B"), one segment
+  -- per heading (query/group.lua).  A `group by` level like any other: it
+  -- keeps its place among the plain `group by` lines, in line order.
+  do
+    local rest = lower:match("^group by heading path(.*)$")
+    if rest and (rest == "" or rest:match("^%s")) then
+      rest = vim.trim(rest)
+      local reverse = false
+      if rest == "reverse" or rest:match("%sreverse$") then
+        reverse = true
+        rest = vim.trim(rest:sub(1, -#"reverse" - 1))
+      end
+      local from_level = 1
+      if rest ~= "" then
+        local n = rest:match("^from level%s+(%S+)$")
+        from_level = n and n:match("^%d$") and tonumber(n) or nil
+        if from_level == nil or from_level < 1 or from_level > 6 then
+          ast.errors[#ast.errors + 1] = {
+            kind = "parse_error",
+            msg = "`# nvim: group by heading path`: expected `from level <1-6>`: " .. line,
+            line = line_num,
+          }
+          return
+        end
+      end
+      ast.group_by[#ast.group_by + 1] = { key = "heading path", reverse = reverse, from_level = from_level }
       return
     end
   end

@@ -13,6 +13,8 @@
 -- " / " split of the joined group name — a heading can contain " / "):
 --
 --   heading                  → daily note, in that heading's section
+--   heading path             → daily note, under that heading chain (missing
+--                              headings are created; `# nvim:` key)
 --   (No heading)             → daily note, before the first heading
 --   tags / priority / status → daily note, end of file + group attribute (P9)
 --   filename                 → the end of that file (task B's source note)
@@ -48,13 +50,19 @@ local FALLBACK_TAIL = " — kept below the dashboard; move it where it belongs"
 ---   in_section true → place in the *heading* section (note_placement.place);
 ---              false → end of file (note_placement.append)
 ---   heading    the section heading text; nil with in_section = "(No heading)"
+---   heading_path the heading chain of a "heading path" level (outermost
+---              first); nil for "(No heading)".  Set only when path_mode.
+---   path_mode  true for a "heading path" level
+---   from_level that level's `from level`
 ---   attrs      group_attr context for the ROOT tasks ({ by, value } list)
 ---   reason     the group key that forces the fallback
 ---
---- @param group_by table[]   { { key, reverse }, … }
+--- @param group_by table[]   { { key, reverse, from_level? }, … }
 --- @param segments string[]  one segment per group_by level
+--- @param parts    string[][]|nil  one parts list per level (query/group.lua);
+---                 nil = split a heading path segment on " > "
 --- @return table
-function M.target(group_by, segments)
+function M.target(group_by, segments, parts)
   local t = { kind = "daily", in_section = false, heading = nil, attrs = {} }
   local has_filename = false
   local location = nil
@@ -64,6 +72,17 @@ function M.target(group_by, segments)
     if key == "heading" then
       t.in_section = true
       t.heading = (seg ~= "(No heading)") and seg or nil
+    elseif key == "heading path" then
+      t.in_section = true
+      t.path_mode = true
+      t.from_level = directive.from_level or 1
+      local p = (parts and parts[i])
+        or vim.split(seg, require("obsidian-tasks.query.group").HEADING_PATH_SEP, { plain = true })
+      if #p == 0 or (#p == 1 and p[1] == "(No heading)") then
+        t.heading_path = nil
+      else
+        t.heading_path = p
+      end
     elseif key == "filename" then
       has_filename = true
     elseif LOCATION_KEYS[key] then
@@ -175,6 +194,40 @@ function M.heading_level(lines, row, text)
     end
   end
   return nil
+end
+
+--- Levels of the heading chain above 0-indexed *row* in *lines*, when that
+--- chain (counted from *from_level*) is *parts* (the chain task B really sits
+--- under); else nil.
+---
+--- @param lines      string[]
+--- @param row        integer
+--- @param from_level integer
+--- @param parts      string[]
+--- @return integer[]|nil
+function M.heading_path_levels(lines, row, from_level, parts)
+  local heading_mod = require("obsidian-tasks.index.heading")
+  local st = md_structure.scan(lines)
+  local stack = {}
+  for r = 0, math.min(row, #lines - 1) do
+    local text, level = st.heading(r + 1)
+    if text ~= nil then
+      stack = heading_mod.push(stack, level, text)
+    end
+  end
+  local levels = {}
+  for _, h in ipairs(stack) do
+    if h.level >= from_level and h.text ~= "" then
+      if h.text ~= parts[#levels + 1] then
+        return nil
+      end
+      levels[#levels + 1] = h.level
+    end
+  end
+  if #levels ~= #parts then
+    return nil
+  end
+  return levels
 end
 
 -- ── Effectful parts ───────────────────────────────────────────────────────────
@@ -325,8 +378,10 @@ function M.write(bufnr, block, ctx)
   -- 1. Target from the structured group segments.
   local group_by = ctx.ungrouped and {} or (blk.group_by or {})
   local segments = {}
+  local parts = nil
   if #group_by > 0 then
     segments = (blk.group_segments or {})[ctx.group_name or ""]
+    parts = (blk.group_parts or {})[ctx.group_name or ""]
     if segments == nil then
       -- A group the last run did not produce (a linger-only group): split the
       -- name only when the split is unambiguous.
@@ -336,7 +391,7 @@ function M.write(bufnr, block, ctx)
       end
     end
   end
-  local target = M.target(group_by, segments)
+  local target = M.target(group_by, segments, parts)
   if target.kind == "fallback" then
     return "fallback",
       ("group by %s: a new task at the top of a group has no note to go to"):format(target.reason) .. FALLBACK_TAIL
@@ -400,9 +455,26 @@ function M.write(bufnr, block, ctx)
   end
 
   -- 6. Placement.  A heading we create copies the level of task B's real
-  -- heading line (walk up from B's source row), else "##".
+  -- heading line (walk up from B's source row), else "##".  A heading path
+  -- copies B's level for each heading of the chain (note_placement.place_path
+  -- moves a level that would break the chain).
   local placed
-  if target.in_section then
+  if target.path_mode and target.heading_path then
+    local levels = nil
+    if ctx.b_meta and ctx.b_meta.source_file and ctx.b_meta.source_row then
+      local ok_b, b_lines = pcall(vim.fn.readfile, ctx.b_meta.source_file)
+      if ok_b and type(b_lines) == "table" then
+        levels = M.heading_path_levels(b_lines, ctx.b_meta.source_row, target.from_level, target.heading_path)
+      end
+    end
+    placed = placement.place_path(lines, target.heading_path, target.from_level, levels, built.lines)
+    if placed == nil then
+      return "fallback", "no heading level rebuilds the heading path in " .. shown .. FALLBACK_TAIL
+    end
+    for j, text in ipairs(target.heading_path) do
+      shown = shown .. " › " .. string.rep("#", placed.levels[j] or 2) .. " " .. text
+    end
+  elseif target.in_section then
     local level = nil
     if target.heading and ctx.b_meta and ctx.b_meta.source_file and ctx.b_meta.source_row then
       local ok_b, b_lines = pcall(vim.fn.readfile, ctx.b_meta.source_file)

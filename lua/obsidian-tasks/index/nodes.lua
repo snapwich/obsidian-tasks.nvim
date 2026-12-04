@@ -88,9 +88,13 @@ function M.parse_lines(lines, opts)
   -- Headings and list items come from the shared fence/frontmatter-aware scan.
   local structure = require("obsidian-tasks.util.md_structure").scan(lines, { heading = opts.heading })
   local on_task = opts.on_task
+  local heading_mod = require("obsidian-tasks.index.heading")
 
   local nodes = {}
   local current_heading = nil
+  -- Every open heading above the line, outermost first (index/heading.lua
+  -- M.push).  A new list per heading, so tasks can share it.
+  local heading_stack = {}
 
   -- Indent stack of { width, line_num } for resolving parent_line.  The parent
   -- of a node is the nearest node above it with a strictly smaller indent
@@ -112,9 +116,12 @@ function M.parse_lines(lines, opts)
       nodes[#nodes + 1] = { kind = "blank", line_num = line_num }
     elseif not is_code then
       -- ── heading (separate axis; not a node) ────────────────────────────────
-      local h = structure.heading(i)
+      local h, level = structure.heading(i)
       if h ~= nil then
         current_heading = h
+        -- An injected test parser may return the text only.
+        level = level or #(line:match("^#+") or "#")
+        heading_stack = heading_mod.push(heading_stack, level, h)
         -- A heading is a structural break: flush the indent stack so the next
         -- list item starts fresh at top-level.  No subtree spans a heading.
         stack = {}
@@ -136,6 +143,7 @@ function M.parse_lines(lines, opts)
           local task = parse.parse(line)
           if task ~= nil then
             task.heading = current_heading
+            task.heading_path = heading_stack
             local keep = true
             if on_task then
               keep = on_task(task) ~= false

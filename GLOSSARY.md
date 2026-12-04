@@ -77,7 +77,11 @@ The label shown above the first task of a group; it is not a buffer row.
 _Avoid_: heading (that is a markdown heading in a note)
 
 **Location group**:
-A group whose key is a place (heading, filename, folder, path, root), so membership comes from where the task is, not from its attributes.
+A group whose key is a place (heading, heading path, filename, folder, path, root), so membership comes from where the task is, not from its attributes.
+
+**Heading path**:
+The chain of headings above a task, from the outermost heading to the nearest one (`# nvim: group by heading path`). Shown joined with ` > `; `from level N` keeps only the headings at level N or deeper. A **parent group** is a heading path group whose path is the start of another group's path (its **child group**).
+_Avoid_: breadcrumb, heading hierarchy
 
 **Group attribute**:
 The tag, priority, or status that defines a group; it is added to a task inserted into that group.

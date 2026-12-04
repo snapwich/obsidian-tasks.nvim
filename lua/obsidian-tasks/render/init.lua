@@ -182,6 +182,7 @@ end
 --       line_map          = { [lnum] = {src_path, src_line, src_hash, rendered_text, group_name, group_index, linger?, dim?} },
 --       group_by, sort_by = the block's directives,
 --       group_segments    = { [group_name] = { seg1, seg2, … } },
+--       group_parts       = { [group_name] = { parts1, parts2, … } },
 --       filters           = the query's filter nodes,
 --       tree              = boolean (`show tree`),
 --     },
@@ -198,6 +199,18 @@ local function group_segments_of(result)
   local out = {}
   for _, g in ipairs((result and result.groups) or {}) do
     out[g.name] = g.segments
+  end
+  return out
+end
+
+--- Group name → per-key parts list (one list per key; a heading path key has
+--- one part per heading).  See query/group.lua resolve_detailed.
+--- @param result table|nil  query_run.run result
+--- @return table<string, string[][]>
+local function group_parts_of(result)
+  local out = {}
+  for _, g in ipairs((result and result.groups) or {}) do
+    out[g.name] = g.parts
   end
   return out
 end
@@ -803,6 +816,7 @@ function M.render_buffer(bufnr, workspace)
           -- its AST (the "this query hides it" check reruns the query, so a
           -- `limit` counts too), and the `show tree` flag.
           group_segments = group_segments_of(pb.result),
+          group_parts = group_parts_of(pb.result),
           filters = (pb.ast and pb.ast.filters) or {},
           ast = pb.ast,
           tree = (pb.ast and pb.ast.tree) or false,

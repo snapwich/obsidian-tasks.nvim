@@ -10,6 +10,10 @@
 
 local M = {}
 
+-- Joins the headings of a `# nvim: group by heading path` segment ("A > B").
+local HEADING_PATH_SEP = " > "
+M.HEADING_PATH_SEP = HEADING_PATH_SEP
+
 -- ── helpers ───────────────────────────────────────────────────────────────────
 
 local DATE_NONE = "No date"
@@ -110,6 +114,26 @@ local function heading_group(task, _path)
   return "(No heading)"
 end
 
+--- Heading path parts of *task* for `# nvim: group by heading path from level
+--- N`: the heading texts at level N or deeper, outermost first, or
+--- { "(No heading)" } when there is none.  A task without a recorded stack (one
+--- not built by the indexer) falls back to its single nearest heading.
+--- @return string[]
+local function heading_path_parts(task, from_level)
+  local parts
+  if task.heading_path ~= nil then
+    parts = require("obsidian-tasks.index.heading").path(task.heading_path, from_level)
+  elseif task.heading and task.heading ~= "" then
+    parts = { task.heading }
+  else
+    parts = {}
+  end
+  if #parts == 0 then
+    return { "(No heading)" }
+  end
+  return parts
+end
+
 local function recurrence_group(task)
   local rec = task.fields and task.fields.recurrence
   if rec and rec ~= "" then
@@ -207,6 +231,24 @@ local function resolve_key(task, path, key)
   return { "Unknown" }
 end
 
+--- The values of one group_by *directive* for *task*, each as { segment,
+--- parts }.  `parts` is the segment's ordering units: one per heading for
+--- "heading path" (the segment is the parts joined with " > "), else the
+--- segment alone.
+---
+--- @return table[]  { { segment = string, parts = string[] }, … }
+local function resolve_values(task, path, directive)
+  if directive.key == "heading path" then
+    local parts = heading_path_parts(task, directive.from_level)
+    return { { segment = table.concat(parts, HEADING_PATH_SEP), parts = parts } }
+  end
+  local out = {}
+  for i, seg in ipairs(resolve_key(task, path, directive.key)) do
+    out[i] = { segment = seg, parts = { seg } }
+  end
+  return out
+end
+
 -- ── public API ─────────────────────────────────────────────────────────────────
 
 --- Return the task's group memberships, each as the joined display name PLUS
@@ -221,44 +263,52 @@ end
 --- `segments` has exactly one entry per group_by directive (empty when
 --- ungrouped), so `segments[i]` always belongs to `group_by_list[i]`.
 ---
+--- `parts[i]` is the list of ordering units of `segments[i]`: one per heading
+--- for a "heading path" key (`# nvim: group by heading path`), else
+--- `{ segments[i] }`.  Group ordering walks the parts, so a heading path sorts
+--- one heading at a time and a parent group stays with its children.
+---
 --- @param task         table
 --- @param path         string
---- @param group_by_list table[]  list of { key, reverse }
---- @return table[]  list of { name = string, segments = string[] }
+--- @param group_by_list table[]  list of { key, reverse, from_level? }
+--- @return table[]  list of { name = string, segments = string[], parts = string[][] }
 function M.resolve_detailed(task, path, group_by_list)
   if not group_by_list or #group_by_list == 0 then
-    return { { name = "", segments = {} } } -- ungrouped: single empty-string group
+    return { { name = "", segments = {}, parts = {} } } -- ungrouped: single empty-string group
   end
 
-  -- For each key, get the list of name segments.
-  -- Tags can produce multiple segments → cartesian expansion.
-  local segments_per_key = {}
+  -- For each key, get the list of values.
+  -- Tags can produce multiple values → cartesian expansion.
+  local values_per_key = {}
   for _, directive in ipairs(group_by_list) do
-    segments_per_key[#segments_per_key + 1] = resolve_key(task, path, directive.key)
+    values_per_key[#values_per_key + 1] = resolve_values(task, path, directive)
   end
 
-  -- Cartesian product of all key segments (usually 1×1×1…).
+  -- Cartesian product of all key values (usually 1×1×1…).
   local combinations = { {} }
-  for _, segs in ipairs(segments_per_key) do
+  for _, values in ipairs(values_per_key) do
     local new_combos = {}
     for _, combo in ipairs(combinations) do
-      for _, seg in ipairs(segs) do
+      for _, value in ipairs(values) do
         local new_combo = {}
-        for _, part in ipairs(combo) do
-          new_combo[#new_combo + 1] = part
+        for _, v in ipairs(combo) do
+          new_combo[#new_combo + 1] = v
         end
-        new_combo[#new_combo + 1] = seg
+        new_combo[#new_combo + 1] = value
         new_combos[#new_combos + 1] = new_combo
       end
     end
     combinations = new_combos
   end
 
-  -- `combo` is freshly built above and never aliased into segments_per_key, so
-  -- handing it straight to the caller is safe and costs no extra allocation.
   local memberships = {}
   for _, combo in ipairs(combinations) do
-    memberships[#memberships + 1] = { name = table.concat(combo, " / "), segments = combo }
+    local segments, parts = {}, {}
+    for i, value in ipairs(combo) do
+      segments[i] = value.segment
+      parts[i] = value.parts
+    end
+    memberships[#memberships + 1] = { name = table.concat(segments, " / "), segments = segments, parts = parts }
   end
   return memberships
 end
