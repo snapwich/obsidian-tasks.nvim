@@ -881,6 +881,39 @@ function M.parse(query_text)
   -- `sort groups by` orders groups; with no `group by` there are no groups to
   -- order.  Checked here rather than in parse_nvim_directive because directives
   -- are parsed in line order and `group by` may appear AFTER the comment line.
+  -- `# nvim: group by heading path` takes the place of `group by heading`.
+  -- The Obsidian desktop plugin ignores the `# nvim:` line, so a block that
+  -- has both groups by heading there and by heading path here.  The path goes
+  -- to the position of the first `group by heading` line, so both programs
+  -- have the same number of group levels.  Done after the line loop because
+  -- the two lines can come in any order.
+  do
+    local path_entry = nil
+    local has_heading = false
+    for _, g in ipairs(ast.group_by) do
+      if g.key == "heading path" and path_entry == nil then
+        path_entry = g
+      elseif g.key == "heading" then
+        has_heading = true
+      end
+    end
+    if path_entry and has_heading then
+      local merged = {}
+      local placed = false
+      for _, g in ipairs(ast.group_by) do
+        if g.key == "heading" then
+          if not placed then
+            merged[#merged + 1] = path_entry
+            placed = true
+          end
+        elseif g ~= path_entry then
+          merged[#merged + 1] = g
+        end
+      end
+      ast.group_by = merged
+    end
+  end
+
   if #ast.sort_groups_by > 0 and #ast.group_by == 0 then
     ast.errors[#ast.errors + 1] = {
       kind = "parse_error",

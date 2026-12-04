@@ -391,6 +391,34 @@ T["render: sort groups by priority moves the family as one, parent first"] = fun
   child.stop()
 end
 
+T["render: with the `group by heading` fallback line, the groups are the path groups"] = function()
+  local child = spawn({
+    files = { ["projects/work.md"] = WORK },
+    query = { "not done", "group by heading", "# nvim: group by heading path from level 2" },
+  })
+  eq(headers(child), {
+    "## AI prototyping",
+    "## AI prototyping > meeting with chris",
+    "## Alpha",
+    "## Hiring",
+  })
+  child.stop()
+end
+
+T["group top: with the fallback line, the task goes under the whole chain"] = function()
+  local child = spawn({
+    files = { ["projects/work.md"] = WORK },
+    query = { "not done", "group by heading", "# nvim: group by heading path from level 2" },
+  })
+  on_group_top(child, "AI prototyping > meeting with chris")
+  child.type_keys("O", "Call chris back", "<Esc>")
+  settle()
+
+  eq(daily_lines(child), { "## AI prototyping", "### meeting with chris", "- [ ] Call chris back #task" })
+  assert_in_group(child, "Call chris back", "AI prototyping > meeting with chris")
+  child.stop()
+end
+
 T["render: a bad from level is a query error"] = function()
   local child = spawn({
     files = { ["projects/work.md"] = WORK },

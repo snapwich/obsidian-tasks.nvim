@@ -169,6 +169,56 @@ T["parse"]["plain `group by heading path` (no # nvim:) is not accepted"] = funct
   eq(#ast.errors, 1)
 end
 
+--- The group_by keys of a parsed query, in order.
+local function keys(query)
+  local ast = qp.parse(query)
+  eq(ast.errors, {})
+  local out = {}
+  for _, g in ipairs(ast.group_by) do
+    out[#out + 1] = g.key
+  end
+  return out, ast
+end
+
+T["parse"]["replaces `group by heading` (the fallback for Obsidian), path line after"] = function()
+  eq(keys("group by heading\n# nvim: group by heading path from level 2"), { "heading path" })
+end
+
+T["parse"]["replaces `group by heading`, path line before"] = function()
+  eq(keys("# nvim: group by heading path\ngroup by heading"), { "heading path" })
+end
+
+T["parse"]["the path takes the position of `group by heading`"] = function()
+  eq(
+    keys("group by filename\ngroup by heading\ngroup by priority\n# nvim: group by heading path"),
+    { "filename", "heading path", "priority" }
+  )
+  eq(keys("# nvim: group by heading path\ngroup by filename\ngroup by heading"), { "filename", "heading path" })
+end
+
+T["parse"]["the path keeps its own flags; `group by heading reverse` does not count"] = function()
+  local _, ast = keys("group by heading reverse\n# nvim: group by heading path from level 2")
+  eq(ast.group_by, { { key = "heading path", reverse = false, from_level = 2 } })
+end
+
+T["parse"]["every `group by heading` line goes; the path is at the first one"] = function()
+  eq(
+    keys("group by heading\ngroup by priority\ngroup by heading\n# nvim: group by heading path"),
+    { "heading path", "priority" }
+  )
+end
+
+T["parse"]["without the path, `group by heading` is unchanged"] = function()
+  eq(keys("group by heading\ngroup by priority"), { "heading", "priority" })
+end
+
+T["parse"]["with the fallback line, the groups are the path groups"] = function()
+  local items = items_of({ "# T", "## A", "- [ ] a", "### B", "- [ ] b" })
+  local plain = run("# nvim: group by heading path from level 2", items)
+  local fallback = run("group by heading\n# nvim: group by heading path from level 2", items)
+  eq(names(fallback), names(plain))
+end
+
 T["parse"]["it counts as a group by for `sort groups by`"] = function()
   local ast = qp.parse("# nvim: sort groups by priority\n# nvim: group by heading path")
   eq(ast.errors, {})

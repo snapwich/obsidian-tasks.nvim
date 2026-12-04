@@ -768,10 +768,21 @@ chris" (the file name, then the heading path).
 
 Compatibility ~
 
-The directive is a comment. The Obsidian desktop plugin ignores it, so
-the same block has one `group by` level less there. A heading whose text
-contains ` > ` makes the group name ambiguous. The plugin does not
-change the text, and the group order stays correct.
+The directive is a comment, so the Obsidian desktop plugin ignores it.
+To group by heading there, also write a `group by heading` line:
+>
+    group by heading
+    # nvim: group by heading path from level 2
+<
+The Obsidian desktop plugin uses `group by heading` and ignores the
+`# nvim:` line. This plugin ignores the `group by heading` lines and
+puts the heading path at the position of the first one. Thus the two
+programs have the same number of group levels, and the order of the two
+lines is not important. The `reverse` of the `# nvim:` line applies,
+not the `reverse` of `group by heading`.
+
+A heading whose text contains ` > ` makes the group name ambiguous. The
+plugin does not change the text, and the group order stays correct.
 
 Errors ~
 
@@ -782,10 +793,14 @@ Example ~
 >
     ```tasks
     not done
+    group by heading
     # nvim: group by heading path from level 2
     # nvim: sort groups by priority
     ```
 <
+In this plugin, the groups are heading paths from level 2, in the order
+of their best task. In the Obsidian desktop plugin, the groups are the
+nearest headings, in alphabetical order.
 
                                                    *obsidian-tasks-query-limit*
 limit ~
